@@ -3,11 +3,13 @@
 import React, { useState, useEffect } from 'react';
 import { Wallet, Target, TrendingDown, PlusCircle } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import { usePlaidLink } from 'react-plaid-link';
 
 export default function Dashboard() {
   // 2. STATE HOOKS (Your app's "memory")
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
+  const [linkToken, setLinkToken] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [balance, setBalance] = useState(2500);
   const [goals, setGoals] = useState([
@@ -17,6 +19,20 @@ export default function Dashboard() {
   const [debts, setDebts] = useState([
     { id: '1', name: "Student Loan", total_amount: 5000, interest_rate: 4.5 }
   ]);
+
+  const { open, ready } = usePlaidLink({
+    token: linkToken,
+    onSuccess: async (public_token, metadata) => {
+      await fetch('/api/plaid/exchange-public-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ public_token }),
+      });
+
+      alert("Bank Connected! Your Walmart account is now synced.");
+      // Optional: refresh data here
+    },
+  });
 
   // 3. FETCH DATA (Talking to your Supabase Database)
   useEffect(() => {
@@ -28,6 +44,15 @@ export default function Dashboard() {
       if (debtsData && debtsData.length > 0) setDebts(debtsData);
     }
     fetchData();
+  }, []);
+
+  useEffect(() => {
+    const getLinkToken = async () => {
+      const response = await fetch('/api/plaid/create-link-token', { method: 'POST' });
+      const data = await response.json();
+      setLinkToken(data.link_token);
+    };
+    getLinkToken();
   }, []);
 
   const handleAddTransaction = async (e: React.FormEvent) => {
@@ -61,9 +86,19 @@ export default function Dashboard() {
   return (
     <main className="min-h-screen bg-slate-50 p-8 font-sans text-slate-900">
       <div className="max-w-5xl mx-auto">
-        <header className="mb-8 text-center md:text-left">
-          <h1 className="text-3xl font-bold tracking-tight text-slate-900">Financial Command Center</h1>
-          <p className="text-slate-500 italic">Managing the Lexus fund and the PR getaway.</p>
+        <header className="mb-8 flex flex-col gap-4 md:flex-row md:items-center md:justify-between text-center md:text-left">
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight text-slate-900">Financial Command Center</h1>
+            <p className="text-slate-500 italic">Managing the Lexus fund and the PR getaway.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => open()}
+            disabled={!ready || !linkToken}
+            className="bg-black text-white px-4 py-2 rounded-lg font-medium hover:bg-slate-800 transition disabled:opacity-50"
+          >
+            Connect Bank Account
+          </button>
         </header>
 
         {/* Top Stats */}
@@ -97,6 +132,26 @@ export default function Dashboard() {
                   </div>
                 );
               })}
+            </div>
+          </section>
+
+          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 lg:col-span-2">
+            <h2 className="text-xl font-semibold mb-6 text-slate-800">Recent Activity</h2>
+            <div className="divide-y divide-slate-100">
+              <div className="py-4 flex justify-between items-center">
+                <div>
+                  <p className="font-medium text-slate-900">Walmart Payroll</p>
+                  <p className="text-sm text-slate-500">April 3, 2026</p>
+                </div>
+                <span className="text-emerald-600 font-bold">+$850.00</span>
+              </div>
+              <div className="py-4 flex justify-between items-center">
+                <div>
+                  <p className="font-medium text-slate-900">Shell Gas Station (Lexus)</p>
+                  <p className="text-sm text-slate-500">April 1, 2026</p>
+                </div>
+                <span className="text-rose-600 font-bold">-$55.20</span>
+              </div>
             </div>
           </section>
 
