@@ -1,33 +1,57 @@
-import { Configuration, PlaidApi, PlaidEnvironments } from 'plaid';
-import { NextResponse } from 'next/server';
-
-const configuration = new Configuration({
-  basePath: PlaidEnvironments[process.env.PLAID_ENV || 'sandbox'],
-  baseOptions: {
-    headers: {
-      'PLAID-CLIENT-ID': process.env.PLAID_CLIENT_ID,
-      'PLAID-SECRET': process.env.PLAID_SECRET,
-    },
-  },
-});
-
-const plaidClient = new PlaidApi(configuration);
+import axios from "axios";
+import { NextResponse } from "next/server";
+import {
+  formatPlaidApiError,
+  importPlaidTransactionsAndBalance,
+  resolveInstitutionName,
+} from "@/lib/plaid-import";
+import { getPlaidClient } from "@/lib/get-plaid-client";
+import { upsertBankAccount } from "@/lib/bank-accounts";
 
 export async function POST(request: Request) {
-  const { public_token } = await request.json();
+  let body: { public_token?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const public_token = body?.public_token;
+  if (typeof public_token !== "string" || !public_token.trim()) {
+    return NextResponse.json({ error: "public_token is required" }, { status: 400 });
+  }
 
   try {
-    const response = await plaidClient.itemPublicTokenExchange({
-      public_token: public_token,
-    });
+    const plaid = getPlaidClient();
+    const response = await plaid.itemPublicTokenExchange({ public_token });
 
     const accessToken = response.data.access_token;
     const itemId = response.data.item_id;
 
-    // TODO: Save accessToken to Supabase so you don't have to log in every time!
-    
-    return NextResponse.json({ status: 'success' });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const institution_name = await resolveInstitutionName(accessToken);
+
+    const importResult = await importPlaidTransactionsAndBalance(accessToken, itemId);
+
+    const bankSave = await upsertBankAccount({
+      item_id: itemId,
+      access_token: accessToken,
+      institution_name,
+      current_balance: importResult.current_balance,
+    });
+
+    return NextResponse.json({
+      status: "success",
+      item_id: itemId,
+      institution_name,
+      current_balance: importResult.current_balance,
+      imported: importResult.imported,
+      supabase_error: importResult.supabase_error ?? bankSave.error,
+      plaid_error: importResult.plaid_error,
+    });
+  } catch (error: unknown) {
+    const message = formatPlaidApiError(error);
+    console.error("[exchange-public-token]", message);
+    const status = axios.isAxiosError(error) && error.response?.status ? error.response.status : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

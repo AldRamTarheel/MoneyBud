@@ -1,208 +1,239 @@
 "use client";
-// 1. ALL IMPORTS GO HERE AT THE TOP
-import React, { useState, useEffect } from 'react';
-import { Wallet, Target, TrendingDown, PlusCircle } from 'lucide-react';
-import { supabase } from '@/lib/supabase';
-import { usePlaidLink } from 'react-plaid-link';
+
+import { useState, useEffect, useRef, useCallback } from "react";
+import type { PlaidLinkError } from "react-plaid-link";
+import { usePlaidLink } from "react-plaid-link";
+import { supabase } from "@/lib/supabase";
+import type { Goal, TransactionRow } from "@/lib/database.types";
+import { DashboardHeader } from "@/components/dashboard/DashboardHeader";
+import { StatCards } from "@/components/dashboard/StatCards";
+import { RecentSyncs } from "@/components/dashboard/RecentSyncs";
+import { SavingsGoals } from "@/components/dashboard/SavingsGoals";
+import { CryptoFuturesPlaceholder } from "@/components/dashboard/CryptoFuturesPlaceholder";
+import { ManualQuickAdd } from "@/components/dashboard/ManualQuickAdd";
+
+const PLAID_LINK_TOKEN_KEY = "plaid_link_token";
+
+function clearOAuthParamsFromUrl() {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("oauth_state_id")) return;
+  url.searchParams.delete("oauth_state_id");
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState({}, "", next);
+}
 
 export default function Dashboard() {
-  // 2. STATE HOOKS (Your app's "memory")
-  const [description, setDescription] = useState('');
-  const [amount, setAmount] = useState('');
   const [linkToken, setLinkToken] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [balance, setBalance] = useState(2500);
-  const [goals, setGoals] = useState([
-    { id: '1', name: "Lexus Maintenance", target_amount: 1000, current_amount: 450 },
-    { id: '2', name: "Puerto Rico Trip", target_amount: 2000, current_amount: 1200 }
-  ]);
-  const [debts, setDebts] = useState([
-    { id: '1', name: "Student Loan", total_amount: 5000, interest_rate: 4.5 }
-  ]);
+  const [receivedRedirectUri, setReceivedRedirectUri] = useState<string | undefined>(undefined);
+  const [balance, setBalance] = useState(0);
+  const [linkedBankCount, setLinkedBankCount] = useState(0);
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [transactions, setTransactions] = useState<TransactionRow[]>([]);
+  const [linkInitError, setLinkInitError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const oauthResumeOpened = useRef(false);
+
+  const loadData = useCallback(async () => {
+    const [goalsRes, transRes, summaryRes] = await Promise.all([
+      supabase.from("goals").select("*").order("created_at", { ascending: true }),
+      supabase.from("transactions").select("*").order("created_at", { ascending: false }).limit(50),
+      fetch("/api/dashboard/summary").then((r) => r.json().catch(() => ({}))),
+    ]);
+
+    if (goalsRes.data) setGoals(goalsRes.data as Goal[]);
+    if (transRes.data) setTransactions(transRes.data as TransactionRow[]);
+    if (summaryRes && typeof summaryRes.balance === "number") {
+      setBalance(summaryRes.balance);
+      setLinkedBankCount(Array.isArray(summaryRes.linked_banks) ? summaryRes.linked_banks.length : 0);
+    }
+  }, []);
+
+  const runTransactionSync = useCallback(async () => {
+    const res = await fetch("/api/plaid/sync-transactions", { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error || "Sync failed");
+    }
+    if (body.errors?.length) {
+      console.warn("Partial sync errors:", body.errors);
+    }
+    return body;
+  }, []);
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await runTransactionSync();
+      await loadData();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Sync failed";
+      if (msg.includes("No linked bank")) {
+        await loadData();
+      } else {
+        alert(msg);
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadData, runTransactionSync]);
+
+  const onSuccess = useCallback(
+    async (public_token: string) => {
+      const res = await fetch("/api/plaid/exchange-public-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ public_token }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(body.error || "Token exchange failed. Check server logs.");
+        return;
+      }
+      if (body.supabase_error) {
+        alert(
+          `Bank linked, but saving data failed:\n\n${body.supabase_error}\n\n` +
+            "Ensure you ran the Supabase migration and set SUPABASE_SERVICE_ROLE_KEY in .env.local."
+        );
+      }
+      if (body.plaid_error) {
+        alert(
+          `Bank linked, but Plaid could not load transactions yet:\n\n${body.plaid_error}\n\n` +
+            "Try Sync & Refresh in a few minutes."
+        );
+      }
+
+      try {
+        await runTransactionSync();
+      } catch {
+        /* exchange already imported; sync is best-effort */
+      }
+
+      try {
+        sessionStorage.removeItem(PLAID_LINK_TOKEN_KEY);
+      } catch {
+        /* ignore */
+      }
+      clearOAuthParamsFromUrl();
+      setReceivedRedirectUri(undefined);
+      await loadData();
+
+      const n = Number(body.imported) || 0;
+      if (!body.supabase_error && !body.plaid_error) {
+        const bank = body.institution_name ? ` (${body.institution_name})` : "";
+        alert(
+          n > 0
+            ? `Bank connected${bank}. Imported ${n} transactions (last 30 days).`
+            : `Bank connected${bank}. No transactions yet — Plaid may need a few minutes; use Sync & Refresh.`
+        );
+      }
+    },
+    [loadData, runTransactionSync]
+  );
+
+  const onExit = useCallback((error: PlaidLinkError | null) => {
+    if (error) {
+      console.error("Plaid Link onExit:", error);
+      const msg = error.display_message || error.error_message || error.error_code || "Link error";
+      alert(msg);
+    }
+    clearOAuthParamsFromUrl();
+    setReceivedRedirectUri(undefined);
+    oauthResumeOpened.current = false;
+  }, []);
 
   const { open, ready } = usePlaidLink({
     token: linkToken,
-    onSuccess: async (public_token, metadata) => {
-      await fetch('/api/plaid/exchange-public-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ public_token }),
-      });
-
-      alert("Bank Connected! Your Walmart account is now synced.");
-      // Optional: refresh data here
-    },
+    receivedRedirectUri,
+    onSuccess,
+    onExit,
   });
 
-  // 3. FETCH DATA (Talking to your Supabase Database)
   useEffect(() => {
-    async function fetchData() {
-      const { data: goalsData } = await supabase.from('goals').select('*');
-      if (goalsData && goalsData.length > 0) setGoals(goalsData);
-      
-      const { data: debtsData } = await supabase.from('debts').select('*');
-      if (debtsData && debtsData.length > 0) setDebts(debtsData);
+    loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const params = new URLSearchParams(window.location.search);
+    const isOAuthReturn = params.has("oauth_state_id");
+
+    if (isOAuthReturn) {
+      const saved = sessionStorage.getItem(PLAID_LINK_TOKEN_KEY);
+      if (saved) {
+        setLinkToken(saved);
+        setReceivedRedirectUri(window.location.href);
+        setLinkInitError(null);
+      } else {
+        setLinkInitError(
+          "OAuth return detected but the Link session was lost. Click Connect Real Bank again."
+        );
+      }
+      return;
     }
-    fetchData();
+
+    fetch("/api/plaid/create-link-token", { method: "POST" })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return data;
+      })
+      .then((data) => {
+        if (data.link_token) {
+          setLinkToken(data.link_token);
+          setLinkInitError(null);
+          try {
+            sessionStorage.setItem(PLAID_LINK_TOKEN_KEY, data.link_token);
+          } catch {
+            /* ignore */
+          }
+        } else {
+          setLinkInitError("No link_token in response.");
+        }
+      })
+      .catch((e: Error) => {
+        console.error(e);
+        setLinkInitError(e.message || "Failed to create Link token.");
+      });
   }, []);
 
   useEffect(() => {
-    const getLinkToken = async () => {
-      const response = await fetch('/api/plaid/create-link-token', { method: 'POST' });
-      const data = await response.json();
-      setLinkToken(data.link_token);
-    };
-    getLinkToken();
-  }, []);
-
-  const handleAddTransaction = async (e: React.FormEvent) => {
-  e.preventDefault();
-  if (!description || !amount) return alert("Please fill out both fields!");
-
-  setIsSubmitting(true);
-
-  // Send to Supabase
-  const { error } = await supabase
-    .from('transactions')
-    .insert([{ 
-        description: description, 
-        amount: parseFloat(amount),
-        category: 'Manual Entry' 
-    }]);
-
-  if (error) {
-    console.error("Error adding transaction:", error);
-    alert("Something went wrong!");
-  } else {
-    // Successfully added! Let's update the UI local state
-    setBalance(prev => prev + parseFloat(amount));
-    setDescription('');
-    setAmount('');
-    alert("Transaction Added! Your balance updated.");
-  }
-  setIsSubmitting(false);
-};
+    if (!receivedRedirectUri || !ready || !linkToken || oauthResumeOpened.current) return;
+    oauthResumeOpened.current = true;
+    open();
+  }, [receivedRedirectUri, ready, linkToken, open]);
 
   return (
-    <main className="min-h-screen bg-slate-50 p-8 font-sans text-slate-900">
-      <div className="max-w-5xl mx-auto">
-        <header className="mb-8 flex flex-col gap-4 md:flex-row md:items-center md:justify-between text-center md:text-left">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight text-slate-900">Financial Command Center</h1>
-            <p className="text-slate-500 italic">Managing the Lexus fund and the PR getaway.</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => open()}
-            disabled={!ready || !linkToken}
-            className="bg-black text-white px-4 py-2 rounded-lg font-medium hover:bg-slate-800 transition disabled:opacity-50"
-          >
-            Connect Bank Account
-          </button>
-        </header>
+    <main className="min-h-screen bg-slate-50 p-6 font-sans text-slate-900 md:p-12">
+      <div className="mx-auto max-w-6xl">
+        <DashboardHeader
+          onConnectBank={() => open()}
+          onRefresh={handleRefresh}
+          connectDisabled={!ready || !linkToken}
+          refreshing={refreshing}
+          linkedBankCount={linkedBankCount}
+        />
 
-        {/* Top Stats */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
-          <StatCard title="Total Balance" value={`$${balance}`} icon={<Wallet className="text-blue-500" />} />
-          <StatCard title="Active Goals" value={goals.length.toString()} icon={<Target className="text-emerald-500" />} />
-          <StatCard title="Total Debt" value={`$${debts.reduce((acc, d) => acc + (Number(d.total_amount) || 0), 0)}`} icon={<TrendingDown className="text-rose-500" />} />
+        {linkInitError && (
+          <p className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            {linkInitError}
+          </p>
+        )}
+
+        <StatCards balance={balance} goalsCount={goals.length} transactionCount={transactions.length} />
+
+        <div className="mb-10">
+          <CryptoFuturesPlaceholder />
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-          {/* Goals Section */}
-          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
-            <h2 className="text-xl font-semibold mb-6 flex items-center gap-2 text-slate-800">
-              <Target size={20} className="text-emerald-500" /> Savings Goals
-            </h2>
-            <div className="space-y-6">
-              {goals.map(goal => {
-                const progress = (goal.current_amount / goal.target_amount) * 100;
-                return (
-                  <div key={goal.id} className="group">
-                    <div className="flex justify-between mb-2">
-                      <span className="font-medium text-slate-700">{goal.name}</span>
-                      <span className="text-sm text-slate-500">${goal.current_amount} / ${goal.target_amount}</span>
-                    </div>
-                    <div className="w-full bg-slate-100 rounded-full h-3 overflow-hidden">
-                      <div 
-                        className="bg-emerald-500 h-3 rounded-full transition-all duration-1000 ease-out" 
-                        style={{ width: `${progress}%` }}
-                      ></div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 lg:col-span-2">
-            <h2 className="text-xl font-semibold mb-6 text-slate-800">Recent Activity</h2>
-            <div className="divide-y divide-slate-100">
-              <div className="py-4 flex justify-between items-center">
-                <div>
-                  <p className="font-medium text-slate-900">Walmart Payroll</p>
-                  <p className="text-sm text-slate-500">April 3, 2026</p>
-                </div>
-                <span className="text-emerald-600 font-bold">+$850.00</span>
-              </div>
-              <div className="py-4 flex justify-between items-center">
-                <div>
-                  <p className="font-medium text-slate-900">Shell Gas Station (Lexus)</p>
-                  <p className="text-sm text-slate-500">April 1, 2026</p>
-                </div>
-                <span className="text-rose-600 font-bold">-$55.20</span>
-              </div>
-            </div>
-          </section>
-
-          {/* Quick Actions Form */}
-          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
-            <h2 className="text-xl font-semibold mb-6 flex items-center gap-2 text-slate-800">
-              <PlusCircle size={20} className="text-blue-500" /> Quick Add
-            </h2>
-            <form className="space-y-4" onSubmit={handleAddTransaction}>
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1">Description</label>
-                <input 
-                  type="text" 
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none transition" 
-                  placeholder="e.g. Walmart Paycheck" 
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1">Amount</label>
-                <input 
-                  type="number" 
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none transition" 
-                  placeholder="0.00" 
-                />
-              </div>
-              <button 
-                disabled={isSubmitting}
-                className="w-full bg-blue-600 text-white py-3 rounded-xl font-bold hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 active:scale-95 disabled:opacity-50"
-              >
-                {isSubmitting ? 'Syncing...' : 'Update Balance'}
-              </button>
-            </form>
-          </section>
+        <div className="mb-10 grid grid-cols-1 gap-10 lg:grid-cols-2">
+          <RecentSyncs transactions={transactions} />
+          <SavingsGoals goals={goals} />
         </div>
+
+        <ManualQuickAdd onAdded={loadData} />
       </div>
     </main>
-  );
-}
-
-function StatCard({ title, value, icon }: { title: string, value: string, icon: React.ReactNode }) {
-  return (
-    <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 flex items-center gap-4 hover:border-blue-200 transition">
-      <div className="p-3 bg-slate-50 rounded-xl">{icon}</div>
-      <div>
-        <p className="text-sm text-slate-500 font-medium">{title}</p>
-        <p className="text-2xl font-bold text-slate-900">{value}</p>
-      </div>
-    </div>
   );
 }
